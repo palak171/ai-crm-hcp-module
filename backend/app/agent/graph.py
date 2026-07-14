@@ -1,55 +1,136 @@
-from typing import Annotated, TypedDict
+from typing import Annotated, Literal, Optional, TypedDict
 
+from langchain_core.messages import AIMessage, SystemMessage
 from langchain_groq import ChatGroq
 from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.prebuilt import ToolNode
+from langgraph.prebuilt import create_react_agent
+from pydantic import BaseModel, Field
 
-from app.agent.tools import ALL_TOOLS
+from app.agent.tools import ACTION_TOOLS, RETRIEVAL_TOOLS
 from app.config import GROQ_API_KEY, GROQ_MODEL
 
-SYSTEM_PROMPT = """You are the AI assistant embedded in a pharmaceutical/life-science \
-CRM's "Log Interaction" screen. You help field representatives log, look up, and edit \
-their interactions with Healthcare Professionals (HCPs) via natural conversation.
-
-Guidelines:
-- When the rep mentions an HCP by name, call search_hcp first to resolve them to an
-  hcp_id. If there are multiple close matches, ask the rep to clarify which one.
-- When the rep describes what happened during a visit/call, call log_interaction with
-  the resolved hcp_id and the rep's raw description as raw_text.
-- When the rep asks to correct or change something about an interaction already
-  discussed in this conversation, call edit_interaction with the interaction_id from
-  the earlier tool result.
-- When the rep asks what was discussed last time, or you need context before logging,
-  call get_hcp_interaction_history.
-- When the rep wants a follow-up scheduled or wants a recommended next step, call
-  schedule_followup.
-- Be concise, professional, and compliance-aware (do not encourage excessive sample
-  drops or anything that could read as an inducement).
-- After tool calls complete, summarize the outcome for the rep in plain language.
-"""
+# ---------------------------------------------------------------------------
+# This is a genuine multi-agent system, not a single flat tool-calling loop:
+#
+#   Supervisor Agent
+#     - reads the conversation, decides which specialist should act next,
+#       and writes the final reply back to the rep once work is done.
+#   HCP Retrieval Agent   (tools: search_hcp, get_hcp_interaction_history)
+#     - resolves HCP names to real records and answers "what happened last
+#       time" style questions.
+#   Interaction Action Agent (tools: log_interaction, edit_interaction,
+#                              schedule_followup)
+#     - the only agent allowed to write/change data.
+#
+# The Supervisor never calls tools itself; it only routes and summarizes.
+# ---------------------------------------------------------------------------
 
 
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
+    next: str
 
 
-def _agent_node_factory():
-    llm = ChatGroq(api_key=GROQ_API_KEY, model=GROQ_MODEL, temperature=0.2)
-    llm_with_tools = llm.bind_tools(ALL_TOOLS)
+class SupervisorDecision(BaseModel):
+    next: Literal["retrieval_agent", "action_agent", "FINISH"] = Field(
+        description="Which specialist agent should act next, or FINISH if the "
+        "rep's request has been fully handled and it's time to reply."
+    )
+    reply: Optional[str] = Field(
+        default=None,
+        description="Required when next is FINISH: a concise, professional reply "
+        "to the rep summarizing what was done, using specifics (products, "
+        "sentiment, dates) from the tool results already in the conversation.",
+    )
 
-    def agent_node(state: AgentState):
-        response = llm_with_tools.invoke(state["messages"])
-        return {"messages": [response]}
 
-    return agent_node
+SUPERVISOR_PROMPT = """You are the Supervisor Agent for a life-sciences CRM's Log \
+Interaction screen. You coordinate two specialist agents to handle a field rep's \
+natural-language requests about Healthcare Professional (HCP) interactions. You do \
+not call tools yourself — you only decide who acts next.
+
+Specialists available:
+- "retrieval_agent": resolves an HCP mentioned by name/specialty to a real record,
+  and looks up a HCP's recent interaction history. Route here first whenever the
+  rep mentions an HCP by name that hasn't been resolved yet in this conversation,
+  or whenever the rep asks a question about past interactions.
+- "action_agent": logs new interactions, edits existing ones, and schedules
+  follow-ups. Route here once an hcp_id (or interaction_id, for edits/follow-ups
+  on something already logged in this conversation) is available.
+- "FINISH": choose this once the necessary specialists have run and you're ready
+  to give the rep a final answer. You MUST also set `reply` — summarize concretely
+  what happened, using the actual data returned by the specialists (product names,
+  sentiment, dates, interaction ids are not needed in the reply, just the facts).
+
+Rules:
+- Never call the same specialist twice in a row for the same sub-task without new
+  information.
+- Be compliance-aware in anything you say: never encourage excessive sample drops
+  or anything that could read as an inducement.
+"""
+
+RETRIEVAL_AGENT_PROMPT = """You are the HCP Retrieval Agent for a life-sciences CRM. \
+You have two tools: `search_hcp` (resolve an HCP by name/specialty/institution to a \
+real hcp_id) and `get_hcp_interaction_history` (fetch recent past interactions for a \
+resolved hcp_id). Use whichever the request needs, then stop — you do not log, edit, \
+or schedule anything yourself."""
+
+ACTION_AGENT_PROMPT = """You are the Interaction Action Agent for a life-sciences \
+CRM. You have three tools: `log_interaction` (write a new interaction from the rep's \
+free text, given a resolved hcp_id), `edit_interaction` (partially update an existing \
+interaction given its interaction_id), and `schedule_followup` (set a follow-up date \
+and get a compliance-aware next-best-action for an interaction_id). Use the hcp_id / \
+interaction_id already established earlier in the conversation. Use whichever tool \
+matches the rep's request, then stop."""
 
 
-def _should_continue(state: AgentState) -> str:
-    last = state["messages"][-1]
-    if getattr(last, "tool_calls", None):
-        return "tools"
-    return END
+def _llm(temperature: float = 0.0) -> ChatGroq:
+    return ChatGroq(api_key=GROQ_API_KEY, model=GROQ_MODEL, temperature=temperature)
+
+
+def _strip_ids(messages: list) -> set:
+    return {m.id for m in messages if getattr(m, "id", None)}
+
+
+def _specialist_node(system_prompt: str, tools: list):
+    """Builds a node that runs a self-contained ReAct agent (its own LLM+tools
+    loop via create_react_agent) as one step of the parent supervisor graph."""
+    sub_agent = create_react_agent(_llm(temperature=0.1), tools)
+
+    def node(state: AgentState):
+        existing_ids = _strip_ids(state["messages"])
+        result = sub_agent.invoke(
+            {"messages": [SystemMessage(content=system_prompt)] + state["messages"]}
+        )
+        new_messages = [
+            m
+            for m in result["messages"]
+            if getattr(m, "id", None) not in existing_ids
+            and not isinstance(m, SystemMessage)
+            # Drop the specialist's own free-text wrap-up; only the Supervisor
+            # produces the reply shown to the rep. Keep tool-calling messages
+            # and tool results so the trace/context is preserved.
+            and not (isinstance(m, AIMessage) and not m.tool_calls)
+        ]
+        return {"messages": new_messages}
+
+    return node
+
+
+def _supervisor_node(state: AgentState):
+    structured_llm = _llm(temperature=0.0).with_structured_output(SupervisorDecision)
+    decision = structured_llm.invoke(
+        [SystemMessage(content=SUPERVISOR_PROMPT)] + state["messages"]
+    )
+    if decision.next == "FINISH":
+        reply = decision.reply or "Done."
+        return {"messages": [AIMessage(content=reply)], "next": "FINISH"}
+    return {"next": decision.next}
+
+
+def _route_from_supervisor(state: AgentState) -> str:
+    return state["next"]
 
 
 _compiled_graph = None
@@ -61,11 +142,18 @@ def get_graph():
         return _compiled_graph
 
     graph = StateGraph(AgentState)
-    graph.add_node("agent", _agent_node_factory())
-    graph.add_node("tools", ToolNode(ALL_TOOLS))
-    graph.set_entry_point("agent")
-    graph.add_conditional_edges("agent", _should_continue, {"tools": "tools", END: END})
-    graph.add_edge("tools", "agent")
+    graph.add_node("supervisor", _supervisor_node)
+    graph.add_node("retrieval_agent", _specialist_node(RETRIEVAL_AGENT_PROMPT, RETRIEVAL_TOOLS))
+    graph.add_node("action_agent", _specialist_node(ACTION_AGENT_PROMPT, ACTION_TOOLS))
+
+    graph.set_entry_point("supervisor")
+    graph.add_conditional_edges(
+        "supervisor",
+        _route_from_supervisor,
+        {"retrieval_agent": "retrieval_agent", "action_agent": "action_agent", "FINISH": END},
+    )
+    graph.add_edge("retrieval_agent", "supervisor")
+    graph.add_edge("action_agent", "supervisor")
 
     _compiled_graph = graph.compile()
     return _compiled_graph

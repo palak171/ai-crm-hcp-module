@@ -1,9 +1,9 @@
 from collections import defaultdict
 
 from fastapi import APIRouter
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from app.agent.graph import SYSTEM_PROMPT, get_graph
+from app.agent.graph import get_graph
 from app.schemas import ChatRequest, ChatResponse, ToolCallTrace
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -16,8 +16,6 @@ _threads: dict[str, list] = defaultdict(list)
 @router.post("", response_model=ChatResponse)
 def chat(payload: ChatRequest) -> ChatResponse:
     history = _threads[payload.thread_id]
-    if not history:
-        history.append(SystemMessage(content=SYSTEM_PROMPT))
     history.append(HumanMessage(content=payload.message))
     input_len = len(history)
 

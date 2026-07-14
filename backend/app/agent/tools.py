@@ -163,10 +163,15 @@ def schedule_followup(interaction_id: str, follow_up_date: Optional[str] = None)
         db.close()
 
 
-ALL_TOOLS = [
+RETRIEVAL_TOOLS = [
     search_hcp,
+    get_hcp_interaction_history,
+]
+
+ACTION_TOOLS = [
     log_interaction,
     edit_interaction,
-    get_hcp_interaction_history,
     schedule_followup,
 ]
+
+ALL_TOOLS = RETRIEVAL_TOOLS + ACTION_TOOLS
