@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { useDispatch, useSelector } from "react-redux";
 
 import ChatPanel from "../components/ChatPanel";
@@ -11,7 +11,6 @@ import { fetchInteractions, stopEditing } from "../store/interactionsSlice";
 export default function LogInteractionScreen() {
   const dispatch = useDispatch();
   const selectedHcpId = useSelector((s) => s.hcps.selectedId);
-  const [mode, setMode] = useState("form");
 
   useEffect(() => {
     dispatch(fetchHcps());
@@ -25,28 +24,17 @@ export default function LogInteractionScreen() {
   }, [selectedHcpId, dispatch]);
 
   return (
-    <div>
-      <div className="mode-toggle">
-        <button
-          type="button"
-          className={mode === "form" ? "active" : ""}
-          onClick={() => setMode("form")}
-        >
-          Structured Form
-        </button>
-        <button
-          type="button"
-          className={mode === "chat" ? "active" : ""}
-          onClick={() => setMode("chat")}
-        >
-          Chat with AI
-        </button>
+    <div className="screen-layout">
+      <HcpSelector />
+      <div className="split-panel">
+        <div className="split-panel__pane">
+          <InteractionForm />
+        </div>
+        <div className="split-panel__pane">
+          <ChatPanel />
+        </div>
       </div>
-      <div className="screen-layout">
-        <HcpSelector />
-        {mode === "form" ? <InteractionForm /> : <ChatPanel />}
-        <InteractionHistory />
-      </div>
+      <InteractionHistory />
     </div>
   );
 }

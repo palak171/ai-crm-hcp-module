@@ -19,13 +19,16 @@ services:
   backend:
     build: ./backend
     restart: unless-stopped
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://crm:crm@db:5432/crm}
       GROQ_API_KEY: ${GROQ_API_KEY}
-      GROQ_MODEL: ${GROQ_MODEL:-gemma2-9b-it}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
       DEFAULT_REP_NAME: ${DEFAULT_REP_NAME:-Alex Rivera}
     ports:
       - "8000:8000"
+    volumes:
+      - ./backend/app:/app/app
     depends_on:
       db:
         condition: service_healthy
@@ -37,6 +40,9 @@ services:
       VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
     ports:
       - "5173:5173"
+    volumes:
+      - ./frontend/src:/app/src
+      - ./frontend/index.html:/app/index.html
     depends_on:
       - backend
 
