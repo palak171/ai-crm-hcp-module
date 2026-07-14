@@ -27,9 +27,13 @@ from app.config import GROQ_API_KEY, GROQ_MODEL
 # ---------------------------------------------------------------------------
 
 
+MAX_HOPS = 4  # supervisor -> specialist round-trips allowed before we force a finish
+
+
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
     next: str
+    hops: int
 
 
 class SupervisorDecision(BaseModel):
@@ -140,18 +144,34 @@ def _specialist_node(system_prompt: str, tools: list):
             # and tool results so the trace/context is preserved.
             and not (isinstance(m, AIMessage) and not m.tool_calls)
         ]
-        return {"messages": new_messages}
+        return {"messages": new_messages, "hops": state.get("hops", 0) + 1}
 
     return node
 
 
 def _supervisor_node(state: AgentState):
+    hops = state.get("hops", 0)
+    prompt = SUPERVISOR_PROMPT
+    force_finish = hops >= MAX_HOPS
+    if force_finish:
+        # Safety valve: a weaker/flakier model can get stuck oscillating between
+        # specialists and never emit FINISH, which would otherwise hang the
+        # conversation until LangGraph's recursion limit kills it. Once we've
+        # spent our hop budget, force a finish regardless of what the model
+        # would have chosen on its own.
+        prompt += (
+            "\n\nYou have used all available specialist consultations for this "
+            "turn. You MUST choose FINISH now and summarize whatever has been "
+            "accomplished so far from the conversation, even if incomplete."
+        )
+
     structured_llm = _llm(temperature=0.0).with_structured_output(SupervisorDecision)
     decision = structured_llm.invoke(
-        [SystemMessage(content=SUPERVISOR_PROMPT)] + state["messages"]
+        [SystemMessage(content=prompt)] + state["messages"]
     )
-    if decision.next == "FINISH":
-        reply = decision.reply or "Done."
+
+    if force_finish or decision.next == "FINISH":
+        reply = decision.reply or "I've done what I can for this request so far."
         return {"messages": [AIMessage(content=reply)], "next": "FINISH"}
     return {"next": decision.next}
 
