@@ -1,6 +1,6 @@
 from typing import Annotated, Literal, Optional, TypedDict
 
-from langchain_core.messages import AIMessage, SystemMessage
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_groq import ChatGroq
 from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
@@ -93,15 +93,42 @@ def _strip_ids(messages: list) -> set:
     return {m.id for m in messages if getattr(m, "id", None)}
 
 
+def _filter_history_for_tools(messages: list, allowed_tool_names: set) -> list:
+    """Groq validates that every tool call referenced anywhere in the conversation
+    is declared in the *current* request's tool list. Since each specialist only
+    binds its own subset of the 5 tools, any earlier tool call made by the *other*
+    specialist (e.g. action_agent's log_interaction call, still sitting in shared
+    history) would make Groq reject the request outright. Strip those out — the
+    Supervisor's plain-language reply already carries the outcome forward, so
+    nothing is actually lost from the conversation's meaning."""
+    allowed_call_ids = set()
+    filtered = []
+    for m in messages:
+        if isinstance(m, AIMessage) and m.tool_calls:
+            if all(tc["name"] in allowed_tool_names for tc in m.tool_calls):
+                filtered.append(m)
+                allowed_call_ids.update(tc["id"] for tc in m.tool_calls)
+            # else: drop — this AIMessage called tools this specialist doesn't own
+        elif isinstance(m, ToolMessage):
+            if m.tool_call_id in allowed_call_ids:
+                filtered.append(m)
+            # else: drop the orphaned result for a tool call we just dropped
+        else:
+            filtered.append(m)
+    return filtered
+
+
 def _specialist_node(system_prompt: str, tools: list):
     """Builds a node that runs a self-contained ReAct agent (its own LLM+tools
     loop via create_react_agent) as one step of the parent supervisor graph."""
     sub_agent = create_react_agent(_llm(temperature=0.1), tools)
+    allowed_tool_names = {t.name for t in tools}
 
     def node(state: AgentState):
         existing_ids = _strip_ids(state["messages"])
+        history = _filter_history_for_tools(state["messages"], allowed_tool_names)
         result = sub_agent.invoke(
-            {"messages": [SystemMessage(content=system_prompt)] + state["messages"]}
+            {"messages": [SystemMessage(content=system_prompt)] + history}
         )
         new_messages = [
             m
